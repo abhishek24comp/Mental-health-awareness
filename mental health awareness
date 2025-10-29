@@ -1,0 +1,355 @@
+
+from flask import Flask, request, redirect, url_for, session, render_template_string, g
+from werkzeug.security import generate_password_hash, check_password_hash
+import sqlite3
+import os
+
+APP_SECRET = os.urandom(24)
+DB_PATH = 'mh_quiz.db'
+
+app = Flask(__name__)
+app.secret_key = APP_SECRET
+
+# ---------- Database helpers ----------
+def get_db():
+    db = getattr(g, '_database', None)
+    if db is None:
+        db = g._database = sqlite3.connect(DB_PATH)
+        db.row_factory = sqlite3.Row
+    return db
+
+def init_db():
+    db = sqlite3.connect(DB_PATH)
+    cur = db.cursor()
+    cur.execute('''
+        CREATE TABLE IF NOT EXISTS users (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            username TEXT UNIQUE NOT NULL,
+            password_hash TEXT NOT NULL,
+            fullname TEXT
+        )
+    ''')
+    cur.execute('''
+        CREATE TABLE IF NOT EXISTS results (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER,
+            score INTEGER,
+            max_score INTEGER,
+            analysis TEXT,
+            timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY(user_id) REFERENCES users(id)
+        )
+    ''')
+    db.commit()
+    db.close()
+
+@app.teardown_appcontext
+def close_connection(exception):
+    db = getattr(g, '_database', None)
+    if db is not None:
+        db.close()
+
+# Initialize DB on first run
+if not os.path.exists(DB_PATH):
+    init_db()
+
+# ---------- Templates (inline for single-file delivery) ----------
+BASE = '''
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Mental Health Quiz</title>
+  <style>
+    body{font-family: Arial, sans-serif; background:#f7fafc; color:#111; padding:20px}
+    .container{max-width:800px;margin:0 auto;background:white;padding:20px;border-radius:8px;box-shadow:0 6px 18px rgba(0,0,0,0.06)}
+    header{display:flex;justify-content:space-between;align-items:center}
+    nav a{margin-left:10px;text-decoration:none;color:#0366d6}
+    label{display:block;margin-top:10px}
+    input[type=text], input[type=password], select{width:100%;padding:8px;margin-top:6px;border-radius:4px;border:1px solid #ccc}
+    .btn{display:inline-block;padding:8px 12px;border-radius:6px;background:#0366d6;color:white;text-decoration:none;border:none;cursor:pointer}
+    .danger{background:#d9534f}
+    .result{padding:12px;background:#f1f5f9;border-radius:6px;margin-top:12px}
+    footer{font-size:12px;color:#666;margin-top:16px}
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <h2>Mental Health Awareness — Quiz</h2>
+      <nav>
+        {% if session.get('user') %}
+          Hello, <strong>{{session['user']}}</strong>
+          <a href="{{url_for('quiz')}}">Quiz</a>
+          <a href="{{url_for('profile')}}">Profile</a>
+          <a href="{{url_for('logout')}}" class="btn">Logout</a>
+        {% else %}
+          <a href="{{url_for('login')}}">Login</a>
+          <a href="{{url_for('register')}}" class="btn">Register</a>
+        {% endif %}
+      </nav>
+    </header>
+    <hr>
+    {% block body %}{% endblock %}
+    <footer>
+      <p>Simple demo app. Not a substitute for professional mental health care.</p>
+    </footer>
+  </div>
+</body>
+</html>
+'''
+
+INDEX = '''{% extends base %}{% block body %}
+  <h3>Welcome</h3>
+  <p>This short quiz helps raise awareness. It contains 10 statements. For each, select a number from 1 (least) to 10 (most). There are no "right" answers — be honest for the best feedback.</p>
+  <p><a href="{{url_for('quiz')}}" class="btn">Start the Quiz</a></p>
+{% endblock %}'''
+
+REGISTER = '''{% extends base %}{% block body %}
+  <h3>Register</h3>
+  {% if error %}<div class="result">{{error}}</div>{% endif %}
+  <form method="post">
+    <label>Full name (optional)
+      <input name="fullname" type="text" placeholder="Your full name">
+    </label>
+    <label>Username
+      <input required name="username" type="text">
+    </label>
+    <label>Password
+      <input required name="password" type="password">
+    </label>
+    <button class="btn" type="submit">Register</button>
+  </form>
+{% endblock %}'''
+
+LOGIN = '''{% extends base %}{% block body %}
+  <h3>Login</h3>
+  {% if error %}<div class="result">{{error}}</div>{% endif %}
+  <form method="post">
+    <label>Username
+      <input required name="username" type="text">
+    </label>
+    <label>Password
+      <input required name="password" type="password">
+    </label>
+    <button class="btn" type="submit">Login</button>
+  </form>
+{% endblock %}'''
+
+QUIZ = '''{% extends base %}{% block body %}
+  <h3>10‑Item Awareness Quiz</h3>
+  <form method="post" action="{{url_for('submit_quiz')}}">
+    {% for i, q in enumerate(questions, start=1) %}
+      <div style="margin-top:12px">
+        <strong>{{i}}. {{q}}</strong>
+        <label>Choose (1 = lowest ... 10 = highest)
+          <select name="q{{i}}">
+            {% for v in range(1,11) %}
+              <option value="{{v}}">{{v}}</option>
+            {% endfor %}
+          </select>
+        </label>
+      </div>
+    {% endfor %}
+    <div style="margin-top:14px">
+      <button class="btn" type="submit">Submit</button>
+    </div>
+  </form>
+{% endblock %}'''
+
+RESULT = '''{% extends base %}{% block body %}
+  <h3>Your Result</h3>
+  <div class="result">
+    <p><strong>Score:</strong> {{score}} / {{max_score}}</p>
+    <p><strong>Analysis:</strong> {{analysis}}</p>
+  </div>
+  <p><a href="{{url_for('quiz')}}" class="btn">Retake</a> <a href="{{url_for('profile')}}" class="btn">Go to Profile</a></p>
+{% endblock %}'''
+
+PROFILE = '''{% extends base %}{% block body %}
+  <h3>Profile</h3>
+  <p><strong>Username:</strong> {{user['username']}}</p>
+  <p><strong>Full name:</strong> {{user['fullname'] or '(not set)'}} </p>
+  <h4>Your past results</h4>
+  {% if results %}
+    <table style="width:100%;border-collapse:collapse">
+      <thead><tr><th>When</th><th>Score</th><th>Analysis</th></tr></thead>
+      <tbody>
+      {% for r in results %}
+        <tr style="border-top:1px solid #eee"><td>{{r['timestamp']}}</td><td>{{r['score']}} / {{r['max_score']}}</td><td>{{r['analysis']}}</td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  {% else %}
+    <p>No results yet. Try the quiz!</p>
+  {% endif %}
+{% endblock %}'''
+
+SEARCH = '''{% extends base %}{% block body %}
+  <h3>Search Users</h3>
+  <p>This simple search finds a user by username and lists their quiz results. (No special admin required in this demo.)</p>
+  <form method="get">
+    <label>Username
+      <input name="username" type="text" value="{{request.args.get('username','')}}">
+    </label>
+    <button class="btn" type="submit">Search</button>
+  </form>
+
+  {% if found is not none %}
+    {% if found %}
+      <h4>Found user: {{found['username']}}</h4>
+      <p>Full name: {{found['fullname'] or '(not set)'}} </p>
+      <h4>Results</h4>
+      {% if found_results %}
+        <ul>
+          {% for r in found_results %}
+            <li>{{r['timestamp']}} — {{r['score']}} / {{r['max_score']}} — {{r['analysis']}}</li>
+          {% endfor %}
+        </ul>
+      {% else %}
+        <p>No results for this user.</p>
+      {% endif %}
+    {% else %}
+      <div class="result">No user found with that username.</div>
+    {% endif %}
+  {% endif %}
+{% endblock %}'''
+
+# ---------- Quiz content & analysis ----------
+QUESTIONS = [
+    "I have been feeling energetic and motivated to do daily tasks.",
+    "I find it easy to fall asleep and stay asleep through the night.",
+    "I feel connected to friends or family and enjoy spending time with them.",
+    "My stress levels feel manageable most of the time.",
+    "I can concentrate on tasks without getting easily distracted.",
+    "I feel hopeful about the future.",
+    "I manage my emotions without feeling overwhelmed frequently.",
+    "I enjoy my hobbies and find pleasure in activities I used to like.",
+    "I feel confident handling problems that come up.",
+    "I reach out for help when I need support."
+]
+
+def analyze_score(score, max_score):
+    # We'll compute a percentage and map to categories
+    pct = (score / max_score) * 100
+    if pct >= 80:
+        return "Your responses indicate generally strong wellbeing. Keep maintaining healthy habits. If anything ever feels off, check in with someone you trust."
+    elif pct >= 60:
+        return "Overall moderate wellbeing. You do many things well but could benefit from some self-care steps or talking to someone for support."
+    elif pct >= 40:
+        return "Some concerns are present. Consider small changes (sleep, activity, social time) and reaching out to a friend or professional if things don't improve."
+    else:
+        return "You're showing signs of low wellbeing. It may help to reach out to a mental health professional, a trusted person, or a local helpline — treatment and support can make a big difference."
+
+# ---------- Routes ----------
+@app.route('/')
+def index():
+    return render_template_string(INDEX, base=BASE)
+
+@app.route('/register', methods=['GET','POST'])
+def register():
+    error = None
+    if request.method == 'POST':
+        username = request.form.get('username').strip()
+        password = request.form.get('password')
+        fullname = request.form.get('fullname')
+        if not username or not password:
+            error = 'Username and password required.'
+        else:
+            db = get_db()
+            cur = db.cursor()
+            try:
+                cur.execute('INSERT INTO users (username, password_hash, fullname) VALUES (?, ?, ?)',
+                            (username, generate_password_hash(password), fullname))
+                db.commit()
+                return redirect(url_for('login'))
+            except sqlite3.IntegrityError:
+                error = 'Username already taken.'
+    return render_template_string(REGISTER, error=error, base=BASE)
+
+@app.route('/login', methods=['GET','POST'])
+def login():
+    error = None
+    if request.method == 'POST':
+        username = request.form.get('username').strip()
+        password = request.form.get('password')
+        db = get_db()
+        cur = db.cursor()
+        cur.execute('SELECT * FROM users WHERE username = ?', (username,))
+        row = cur.fetchone()
+        if row and check_password_hash(row['password_hash'], password):
+            session['user'] = row['username']
+            session['user_id'] = row['id']
+            return redirect(url_for('index'))
+        else:
+            error = 'Invalid credentials.'
+    return render_template_string(LOGIN, error=error, base=BASE)
+
+@app.route('/logout')
+def logout():
+    session.clear()
+    return redirect(url_for('index'))
+
+@app.route('/quiz')
+def quiz():
+    # Only logged-in users allowed to take quiz in this demo
+    if not session.get('user'):
+        return redirect(url_for('login'))
+    return render_template_string(QUIZ, questions=QUESTIONS, base=BASE)
+
+@app.route('/submit_quiz', methods=['POST'])
+def submit_quiz():
+    if not session.get('user'):
+        return redirect(url_for('login'))
+    values = []
+    for i in range(1, len(QUESTIONS)+1):
+        v = request.form.get(f'q{i}')
+        try:
+            values.append(int(v))
+        except Exception:
+            values.append(0)
+    score = sum(values)
+    max_score = 10 * len(QUESTIONS)
+    analysis = analyze_score(score, max_score)
+
+    # store in DB
+    db = get_db()
+    cur = db.cursor()
+    cur.execute('INSERT INTO results (user_id, score, max_score, analysis) VALUES (?, ?, ?, ?)',
+                (session.get('user_id'), score, max_score, analysis))
+    db.commit()
+
+    return render_template_string(RESULT, score=score, max_score=max_score, analysis=analysis, base=BASE)
+
+@app.route('/profile')
+def profile():
+    if not session.get('user'):
+        return redirect(url_for('login'))
+    db = get_db()
+    cur = db.cursor()
+    cur.execute('SELECT * FROM users WHERE id = ?', (session.get('user_id'),))
+    user = cur.fetchone()
+    cur.execute('SELECT * FROM results WHERE user_id = ? ORDER BY timestamp DESC', (session.get('user_id'),))
+    results = cur.fetchall()
+    return render_template_string(PROFILE, user=user, results=results, base=BASE)
+
+@app.route('/search')
+def search():
+    username = request.args.get('username')
+    found = None
+    found_results = []
+    if username:
+        db = get_db()
+        cur = db.cursor()
+        cur.execute('SELECT * FROM users WHERE username = ?', (username,))
+        found = cur.fetchone()
+        if found:
+            cur.execute('SELECT * FROM results WHERE user_id = ? ORDER BY timestamp DESC', (found['id'],))
+            found_results = cur.fetchall()
+    return render_template_string(SEARCH, found=found, found_results=found_results, base=BASE)
+
+# Run server
+if __name__ == '__main__':
+    print('Starting Mental Health Quiz app on http://127.0.0.1:5000')
+    app.run(debug=True)
